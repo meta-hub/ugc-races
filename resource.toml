@@ -1,0 +1,18 @@
+[resource]
+description = "Multiplayer races on the game's own race tracks: drive to the start, press E, pick a circuit and race whoever joins."
+version = "0.5.0"
+
+[scripts]
+shared = ["config.lua", "tracks.lua"]
+server = ["server.lua"]
+client = ["client.lua"]
+
+[files]
+ui = [
+    "ui/races.html",
+    "ui/races.css",
+    "ui/maps.js",
+    "ui/races.js",
+    "ui/fonts/BarlowSemiCondensed-600.latin.woff2",
+    "ui/fonts/BarlowSemiCondensed-700.latin.woff2",
+]

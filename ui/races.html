@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Races</title>
+<link rel="stylesheet" href="races.css">
+</head>
+<body>
+<svg id="gates" hidden></svg>
+
+<!-- Top left: who is in the race, before it and during it -->
+<section id="tower" hidden>
+  <header><span id="tower-left"></span><span id="tower-right"></span></header>
+  <div id="about" hidden><div><span id="about-what"></span><span id="about-count"></span></div><svg id="about-map"></svg></div>
+  <ol id="racers"></ol>
+</section>
+
+<!-- Top centre: the lights, then the arrow, and one line of news under either -->
+<div id="top">
+  <div id="lights" hidden><div><i></i><i></i><i></i><i></i><i></i></div><b id="number"></b></div>
+  <div id="way" hidden>
+    <svg id="arrow" viewBox="-55 -50 110 109"><path id="arrow-edge"/><path id="arrow-side"/><path id="arrow-right"/><path id="arrow-left"/></svg>
+    <b id="metres"></b>
+  </div>
+  <div id="news" class="pill" hidden></div>
+</div>
+
+<!-- Bottom right: speed, the track and the lap's four zones -->
+<div id="corner" hidden>
+  <div><p id="speed"><b id="speed-n"></b><span id="speed-unit"></span></p><svg id="live" viewBox="0 0 180 140"></svg></div>
+  <div id="cells" class="cells"></div>
+</div>
+
+<section id="done" hidden>
+  <div id="done-card" class="card">
+    <header><span>Finished</span><span id="done-what"></span></header>
+    <div class="placed"><p><b id="done-place"></b><span id="done-th"></span></p><div><b id="done-time"></b><span id="done-behind"></span></div></div>
+    <p class="best"><span id="done-lap"></span><b id="done-how"></b></p>
+    <div id="done-cells" class="cells"></div>
+  </div>
+  <div id="done-wait" class="pill plain"><b id="done-left"></b><span>for the others to finish</span></div>
+</section>
+
+<section id="results" class="card" hidden>
+  <header><span>Results</span><span id="results-what"></span></header>
+  <table>
+    <thead><tr><th></th><th>Racer</th><th>Time</th><th>Gap</th><th>Best lap</th><th>Z1</th><th>Z2</th><th>Z3</th><th>Z4</th></tr></thead>
+    <tbody id="results-rows"></tbody>
+  </table>
+  <footer><span id="results-record"></span><span id="results-close"></span></footer>
+</section>
+
+<section id="menu" class="card" hidden>
+  <header><h1>Set up a race</h1><button id="close">Close, Esc</button></header>
+  <main>
+    <nav id="circuits"></nav>
+    <div class="pick">
+      <svg id="map" viewBox="0 0 540 380"></svg>
+      <div>
+        <div id="direction"><p>Direction</p><div class="way"><button id="forward">Forward</button><button id="reverse">Reverse</button></div></div>
+        <div><p>Laps</p><div class="step"><button id="less" aria-label="Fewer laps">−</button><b id="laps"></b><button id="more" aria-label="More laps">+</button></div></div>
+      </div>
+    </div>
+    <aside><h2>Best times</h2><p id="best-what"></p><ol id="best"></ol></aside>
+  </main>
+  <footer><span id="sum"></span><button id="host">Open to racers</button></footer>
+</section>
+<script src="maps.js"></script>
+<script src="races.js"></script>
+</body>
+</html>
