@@ -188,7 +188,15 @@ $("less").onclick = () => pick(picked, laps - 1)
 $("more").onclick = () => pick(picked, laps + 1)
 $("close").onclick = () => ugc.send({ type: "close" })
 $("host").onclick = () => ugc.send({ type: "host", track: picked.id, laps })
-addEventListener("keydown", e => { if (e.key === "Escape" && !$("menu").hidden) ugc.send({ type: "close" }) })
+// Esc closes on the way up: the game gets the keyboard back then, and would take
+// one still held down as its own and open its pause menu.
+let escaping = false
+addEventListener("keydown", e => { if (e.key === "Escape" && !$("menu").hidden) escaping = true })
+addEventListener("keyup", e => {
+    if (e.key !== "Escape" || !escaping) return
+    escaping = false
+    if (!$("menu").hidden) ugc.send({ type: "close" })
+})
 
 // At the race start -----------------------------------------------------------------
 

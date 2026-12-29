@@ -1,6 +1,6 @@
 [resource]
 description = "Multiplayer races on the game's own race tracks: drive to the start, press E, pick a circuit and race whoever joins."
-version = "0.5.0"
+version = "0.5.1"
 
 [scripts]
 shared = ["config.lua", "tracks.lua"]
