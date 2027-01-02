@@ -5,7 +5,6 @@
 -- each report against where it last saw the player.
 
 local C = CONFIG
-local HUB = C.hub
 
 local byId = {}
 for _, t in ipairs(TRACKS) do byId[t.id] = t end
@@ -13,6 +12,7 @@ for _, t in ipairs(TRACKS) do byId[t.id] = t end
 local online = {}   -- player -> true
 local lobby         -- { track, laps, closes, order = { player, ... }, at = { player -> where } }: the race being set up
 local race          -- the race that is on
+local back = {}     -- player -> { at, to }: to be put back where they set off from, and when
 local nextRace = 1
 
 -- Best times last in Storage on a dedicated server; elsewhere until the resource stops.
@@ -37,12 +37,12 @@ local function clock(ms)
     return ("%d:%06.3f"):format(ms // 60000, (ms % 60000) / 1000)
 end
 
-local function laps(n)
-    return n == 1 and "1 lap" or n .. " laps"
+local function laps(track, n)
+    return track.oneway and "one way" or n == 1 and "1 lap" or n .. " laps"
 end
 
--- Clients know where the race blips are; the server only the site they are on,
--- and where a player was when they set a race up or joined it.
+-- Clients know where the race blips are; the server only where a player was
+-- when they set a race up or joined it.
 local function near(player, at, metres)
     local pos = Players.position(player)
     return pos and at and dist(pos, at) <= metres and pos or nil
@@ -154,6 +154,7 @@ local function start()
             had = had,                        -- their best through each zone before this race,
             mine = { table.unpack(had) },     -- with this race's,
             zones = {},                       -- and in this race alone
+            from = Players.position(p),       -- put back there after it: no two were in one place
         }
         for z in ipairs(had) do race.racers[p].zones[z] = false end
         names[i] = name(p)
@@ -166,7 +167,7 @@ local function start()
         })
     end
     tellState()
-    Log.info(("race %d on %s, %s: %s"):format(race.id, l.track.name, laps(l.laps), table.concat(names, ", ")))
+    Log.info(("race %d on %s, %s: %s"):format(race.id, l.track.name, laps(l.track, l.laps), table.concat(names, ", ")))
 end
 
 -- The race --------------------------------------------------------------------
@@ -301,6 +302,25 @@ local function tellStandings(now)
     end
 end
 
+-- After the race, or once they have given up.
+local function putBack(player, r)
+    if C.back and r.from and online[player] and not r.back and not race.gridAt then
+        r.back = true
+        back[player] = { at = Timer.now() + C.back, to = r.from }
+    end
+end
+
+local function returns(now)
+    for player, b in pairs(back) do
+        if now >= b.at then
+            back[player] = nil
+            if online[player] and not inLobby(player) and not (race and race.racers[player] and not race.racers[player].left) then
+                Players.teleport(player, { x = b.to.x, y = b.to.y, z = b.to.z + 0.5, heading = b.to.h })
+            end
+        end
+    end
+end
+
 local function over(why)
     local rows = standings()
     local won = rows[1] and rows[1].finished
@@ -316,6 +336,7 @@ local function over(why)
         record = top and { name = top.name, ms = top.ms, new = race.record == true },
     })
     Log.info(("race %d over: %s"):format(race.id, why))
+    for player, r in pairs(race.racers) do putBack(player, r) end
     race = nil
     tellState()
 end
@@ -371,6 +392,7 @@ local function out(player, why)
     if not r or r.left then return false end
     r.left = true
     keepZones(r)
+    putBack(player, r)
     if online[player] then Net.toClient(player, "races:left") end
     if not r.finished and not r.out then
         r.out = why
@@ -399,21 +421,28 @@ Events.on("races:checkpoint", function(ctx, id, index, at)
     pass(ctx.source, index, math.max(math.floor(at), r.times[index - 1] or race.startAt))
 end)
 
+Net.expose("races:facing", { args = { "integer", "number" }, rate = "2/s" })
+Events.on("races:facing", function(ctx, id, h)
+    local r = race and race.id == id and race.racers[ctx.source]
+    if r and r.from and h > -10 and h < 10 then r.from.h = h end
+end)
+
 -- What players ask for ----------------------------------------------------------
 
 Net.expose("races:host", { args = { "string", "integer" }, rate = "2/s" })
 Events.on("races:host", function(ctx, id, n)
     local p, track = ctx.source, byId[id]
     if not track or n < 1 or n > C.maxLaps then return end
+    if track.oneway then n = 1 end
     if race then return say(p, "A race is on. Wait until it is over.") end
     if lobby then return say(p, "A race is being set up already. Press E to join it.") end
-    local at = near(p, HUB, HUB.site)
-    if not at then return say(p, "You are too far from the start.") end
+    local at = Players.position(p)
+    if not at then return end
     lobby = { track = track, laps = n, closes = Timer.now() + C.lobby, order = { p }, start = at, at = { [p] = at } }
     tellState()
     for other in pairs(online) do
         if other ~= p then
-            say(other, ("%s is setting up a race: %s, %s. Drive to the mark on the map to join."):format(name(p), track.name, laps(n)))
+            say(other, ("%s is setting up a race: %s, %s. Drive to the mark on the map to join."):format(name(p), track.name, laps(track, n)))
         end
     end
 end)
@@ -459,7 +488,7 @@ Events.on("races:hello", function(ctx)
 end)
 
 Events.on("player:dropped", function(_, player)
-    online[player] = nil
+    online[player], back[player] = nil, nil
     if not leaveLobby(player) then out(player, "left the server") end
 end)
 
@@ -489,6 +518,7 @@ local function tick(now)
         end
         if lobby and now >= lobby.closes then start() end
     end
+    returns(now)
     if race and race.gridAt and now >= race.gridAt then toGrid() end
     if race and now >= race.startAt then
         for player, r in pairs(race.racers) do

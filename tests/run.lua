@@ -42,23 +42,32 @@ do
         name = function(p) return clients[p] and "P" .. p end,
         identity = function(p) return "id" .. p end,
         position = function(p) return clients[p] and copy(clients[p].pos) end,
-        teleport = function(p, to) clients[p].pos = { x = to.x, y = to.y, z = to.z }; clients[p].heading = to.heading; clients[p].moved = true end,
+        teleport = function(p, to) clients[p].to = to; clients[p].pos = { x = to.x, y = to.y, z = to.z }; clients[p].heading = to.heading; clients[p].moved = true end,
     }
     load(e, { "config.lua", "tracks.lua", "server.lua" })
     server.env = e
 end
 local TRACKS, C = server.env.TRACKS, server.env.CONFIG
+local HUB = { x = -6764.0, y = 2162.0, z = 17.6 }      -- by the Gellhorn starts
+local byId = {}
+for _, t in ipairs(TRACKS) do byId[t.id] = t end
 
 -- The game's race blips, one of another sort of place, and one of the same sort far off.
 local PLACES = {
-    [0xC36784C5] = { x = C.hub.x + 6.25, y = C.hub.y - 3.5, z = C.hub.z + 1.2 },
-    [0xDA361677] = { x = C.hub.x + 140.5, y = C.hub.y + 160, z = C.hub.z },
-    [0xB0205E37] = { x = C.hub.x - 71.3, y = C.hub.y - 82.6, z = C.hub.z - 2 },
-    [0x73E22A37] = { x = C.hub.x + 900, y = C.hub.y, z = C.hub.z },
+    [0xC36784C5] = { x = HUB.x + 6.25, y = HUB.y - 3.5, z = HUB.z + 1.2 },
+    [0xDA361677] = { x = HUB.x + 140.5, y = HUB.y + 160, z = HUB.z },
+    [0xB0205E37] = { x = HUB.x - 71.3, y = HUB.y - 82.6, z = HUB.z - 2 },
+    [0x11111111] = { x = HUB.x + 900, y = HUB.y, z = HUB.z },
 }
+-- The others are by their first track, up to a few hundred metres off and higher or lower; one is far off.
+for i, v in ipairs(C.venues) do
+    local g = byId[v.tracks[1]].grid[1]
+    PLACES[v.place] = PLACES[v.place] or { x = g.x + i * 27.3, y = g.y - i * 19.1, z = g.z + i % 5 * 7 - 14 }
+end
+PLACES[0xABA2F237] = { x = -3700.5, y = 210.25, z = 30 }
 local function client(id, bare)
     local g = { id = id, on = {}, sent = {}, zones = {}, said = {}, prompts = {}, n = 0, marks = 0, car = 500 + id, cars = {},
-        pos = { x = C.hub.x, y = C.hub.y + id, z = C.hub.z } }
+        pos = { x = HUB.x, y = HUB.y + id, z = HUB.z } }
     clients[id] = g
     local e = env(g)
     g.env = e
@@ -76,7 +85,7 @@ local function client(id, bare)
     e.MISC = { ShouldUseMetricMeasurements = function() return id ~= 2 end }
     e.ENTITY = {
         GetEntityCoords = function() return copy(g.pos) end,
-        GetEntitySpeed = function() return 50 end,
+        GetEntitySpeed = function() return 50 end, GetEntityHeading = function() return id / 10 end,
         FreezeEntityPosition = function(car, on) g.cars[car] = on; if car == g.car then g.frozen = on end end,
         GetOffsetFromEntityGivenWorldCoords = function(_, p) return { x = p.x - g.pos.x, y = p.y - g.pos.y, z = 0 } end,
     }
@@ -153,6 +162,8 @@ local function press(id, ms) down[id] = true; step(ms or 100); down[id] = nil; s
 local function labels(g) local o = {}; for _, t in pairs(g.prompts) do o[#o + 1] = t end; table.sort(o); return table.concat(o, ",") end
 
 -- Drives checkpoint to checkpoint at this many metres a second, and stops at the end.
+local function at(p) return { x = p.x, y = p.y, z = p.z } end
+local function apart(p, q) return math.sqrt((p.x - q.x) ^ 2 + (p.y - q.y) ^ 2) end
 local function racer(speed, laps, track, skip)
     local at, total = 1, laps * #track.checkpoints
     return function(g)
@@ -170,20 +181,30 @@ local function racer(speed, laps, track, skip)
 end
 
 -- The track data -----------------------------------------------------------------
-check(#TRACKS == 10, "ten tracks")
-for _, t in ipairs(TRACKS) do
-    assert(#t.grid == 16 and #t.checkpoints >= 4, t.id)
+check(#TRACKS == 40, "forty tracks")
+for n, t in ipairs(TRACKS) do
+    local native = n > 10
+    assert(#t.grid == (native and #t.grid or 16) and #t.grid >= 6 and #t.checkpoints >= 4, t.id)
+    -- The middle of the grid to a little way down the track.
     for i, a in ipairs(t.grid) do
-        for j = i + 1, 16 do
+        for j = i + 1, #t.grid do
             local b = t.grid[j]
-            assert((a.x - b.x) ^ 2 + (a.y - b.y) ^ 2 > 36, t.id .. ": places " .. i .. " and " .. j .. " overlap")
+            assert(apart(a, b) > (native and 3.2 or 6), t.id .. ": places " .. i .. " and " .. j .. " overlap")
         end
         -- Facing the front: each place is behind the last.
-        if i > 2 then
+        if i > 2 and not native then
             local p = t.grid[i - 2]
             local ahead = (p.x - a.x) * -math.sin(a.h) + (p.y - a.y) * math.cos(a.h)
             assert(ahead > 5, t.id .. ": place " .. i .. " faces the wrong way")
         end
+    end
+    assert(#t.line >= 80 and (not t.oneway or t.laps == 1), t.id)
+    if t.oneway then
+        assert(t.checkpoints[#t.checkpoints].at == #t.line // 2, t.id .. ": the line ends at the finish")
+        for i = 2, #t.checkpoints do assert(t.checkpoints[i].at > t.checkpoints[i - 1].at, t.id .. ": gates in order") end
+        local near = math.huge
+        for _, g in ipairs(t.grid) do near = math.min(near, apart({ x = t.line[1], y = t.line[2] }, g)) end
+        assert(near < 6, t.id .. ": and starts at the back of the grid")
     end
     for _, cp in ipairs(t.checkpoints) do
         for _, e in ipairs { cp.a, cp.b } do
@@ -191,7 +212,18 @@ for _, t in ipairs(TRACKS) do
         end
     end
 end
-for i = 1, 10, 2 do assert(TRACKS[i].layout == TRACKS[i + 1].layout and TRACKS[i].layout ~= (TRACKS[i + 2] or {}).layout) end
+for i = 1, 10, 2 do
+    local a, b = TRACKS[i].states, TRACKS[i + 1].states
+    assert(#a == 3 and #b == 3 and a[1][2] == b[1][2] and a[1][2] ~= TRACKS[i + 2].states[1][2])
+end
+do
+    local where = {}
+    for _, v in ipairs(C.venues) do
+        for _, id in ipairs(v.tracks) do assert(byId[id] and not where[id], id); where[id] = true end
+    end
+    for _, t in ipairs(TRACKS) do assert(where[t.id], t.id .. " can't be raced from anywhere") end
+    check(#C.venues == 15, "each is raced from one of the fifteen starts")
+end
 for _, t in ipairs(TRACKS) do
     assert(#t.zones == 4 and t.zones[4] == #t.checkpoints, t.id .. ": four zones, the last to the start line")
     for z = 2, 4 do assert(t.zones[z] > t.zones[z - 1], t.id .. ": zones in order") end
@@ -206,7 +238,7 @@ check(#a.blips == 0, "with no mark of ours on it")
 for place, id in pairs { [0xDA361677] = "c1r", [0xB0205E37] = "c5r" } do
     local at, was = PLACES[place], b.pos
     for _, far in ipairs { 33, 36.5 } do
-        b.pos = { x = at.x + far * 0.6, y = at.y - far * 0.8, z = C.hub.z }
+        b.pos = { x = at.x + far * 0.6, y = at.y - far * 0.8, z = HUB.z }
         step(100)
         assert(labels(b) == (far < 35 and "Race" or ""), ("%08X at %s m: %s"):format(place, far, labels(b)))
         if far < 35 then
@@ -219,7 +251,17 @@ for place, id in pairs { [0xDA361677] = "c1r", [0xB0205E37] = "c5r" } do
     end
     b.pos = was
 end
-check(true, "and at the two others, each found to within 2 m, with circuits of their own")
+for i, v in ipairs(C.venues) do
+    local p, was = PLACES[v.place], b.pos
+    b.pos = { x = p.x + 19.8, y = p.y + 26.4, z = p.z }      -- 33 m off
+    step(60)
+    assert(labels(b) == "Race", ("%08X: %s"):format(v.place, labels(b)))
+    press(2)
+    assert(#b.sent.menu.tracks == #v.tracks and b.sent.menu.tracks[1].id, ("%08X's tracks"):format(v.place))
+    b.on["ui:message"]({}, { type = "close" })
+    b.pos = was
+end
+check(true, "and at the fourteen others, each found to within 2 m, with circuits of their own")
 b.car = nil
 step(200)
 check(labels(b) == "" and b.sent.hub.kind == "foot", "on foot: a hint, no prompt")
@@ -247,7 +289,7 @@ do
     b.pos = was
     step(100)
 end
-check(labels(b) == "Join" and b.said[1]:find("P1 is setting up a race: Circuit 1, 2 laps"), "others are told, and can join")
+check(labels(b) == "Join" and b.said[1]:find("P1 is setting up a race: Gellhorn 1, 2 laps"), "others are told, and can join")
 press(2)
 check(labels(b) == "Leave", "joined")
 check(a.sent.lobby.open and #a.sent.lobby.racers == 2 and a.sent.lobby.racers[1].host and a.sent.lobby.racers[2].name == "P2"
@@ -260,7 +302,7 @@ press(2)
 local c1 = TRACKS[1]
 press(1)
 local function layoutOf(g) return (g.map[0x9F4E7E44 - 0x100000000] or 0) & 0xFFFFFFFF, (g.map[0xEEB4FF18 - 0x100000000] or 0) & 0xFFFFFFFF, g.map[0x70EE08F6] end
-check(layoutOf(a) == c1.layout and select(2, layoutOf(b)) == c1.layout and select(3, layoutOf(b)) == 0x639C4FFC, "the circuit's barriers are put out")
+check(layoutOf(a) == c1.states[1][2] and select(2, layoutOf(b)) == c1.states[1][2] and select(3, layoutOf(b)) == 0x639C4FFC, "the circuit's barriers are put out")
 check(not a.moved, "before the cars are put on the grid")
 check(clock - a.pedals <= 20, "and the pedals are off until then")
 a.drive, b.drive = racer(50, 2, c1), racer(40, 2, c1)
@@ -284,18 +326,28 @@ step(5000)
 check(not a.frozen and not b.frozen and a.pos.x ~= x, "and all go together")
 local late = client(3)
 step(100)
-check(labels(late) == "" and late.sent.hub.kind == "on" and late.sent.hub.track == "Circuit 1" and late.sent.hub.lap == 1, "nobody can set up a race during one")
+check(labels(late) == "" and late.sent.hub.kind == "on" and late.sent.hub.track == "Gellhorn 1" and late.sent.hub.lap == 1, "nobody can set up a race during one")
 step(20000)
 check(a.sent.standings.rows[1].id == 1 and a.sent.standings.rows[2].id == 2, "the faster car leads")
 local mine, theirs = a.sent.standings.rows, b.sent.standings.rows
 check(mine[1].gap == nil and mine[2].gap > 0 and theirs[1].gap == -mine[2].gap, "each sees how far off the other is: " .. mine[2].gap .. " ms")
 check(mine[2].x and a.sent.gate.after and not a.sent.gate.warn and a.sent.gate.turn and a.sent.gate.speed == 50, "both gates are drawn, with the way there and the speed, and no warning")
-check(layoutOf(late) == c1.layout, "one who joins the server during it has the barriers too")
+check(layoutOf(late) == c1.states[1][2], "one who joins the server during it has the barriers too")
 for _ = 1, 240 do if not a.sent.over then step(500) end end
 check(next(a.map) == nil and next(late.map) == nil, "they are taken away after it")
 local function unmarked(g) return #g.blips == 2 and g.blips[1].hidden and g.blips[2].hidden end
 check(unmarked(a) and unmarked(b), "the marks leave the map after it")
 check(late.sent.hub.kind ~= "on", "the hint is over too")
+do
+    a.go, b.go = nil, nil
+    local far = apart(a.pos, HUB)
+    a.to = nil
+    step(C.back - 1500)
+    check(a.to == nil and far > 30, "they are left where they finished for a moment")
+    step(2500)
+    check(apart(a.pos, { x = HUB.x, y = HUB.y + 1 }) < 0.1 and apart(b.pos, { x = HUB.x, y = HUB.y + 2 }) < 0.1
+        and a.to.heading == 0.1 and b.to.heading == 0.2, "then each is put back where they set off from, facing the same way")
+end
 check(a.sent.finished.me ~= nil and b.sent.finished.me and b.sent.finished.place == 2 and b.sent.finished.behind.name == "P1", "a finisher hears their place and who won")
 local res = a.sent.over
 check(res and res.results[1].id == 1 and res.results[1].finished < res.results[2].finished, "both finish, in order")
@@ -334,7 +386,7 @@ do
 end
 
 -- Missing a checkpoint, and cheating --------------------------------------------------
-for _, g in pairs(clients) do g.pos, g.go, g.drive = { x = C.hub.x, y = C.hub.y + g.id, z = C.hub.z }, nil, nil end
+for _, g in pairs(clients) do g.pos, g.go, g.drive = { x = HUB.x, y = HUB.y + g.id, z = HUB.z }, nil, nil end
 step(300)
 check(labels(a) == "Close", "E closes the results")
 press(1)
@@ -374,25 +426,37 @@ server.commands.race.run({ source = 1 }, { action = "leave" })
 step(300)
 a.drive = nil
 check(a.sent.left and a.sent.gate.on == false and not a.frozen, "/race leave ends it for them")
-a.pos = { x = C.hub.x, y = C.hub.y, z = C.hub.z }
+step(C.back + 600)
+check(apart(a.pos, { x = HUB.x, y = HUB.y + 1 }) < 0.1, "and puts them back too")
+a.pos = { x = HUB.x, y = HUB.y, z = HUB.z }
 step(300)
 check(labels(a) == "Race", "and the hub is open again")
 
 -- Driving each track along its line, both warnings stay off ------------------------
 for _, t in ipairs(TRACKS) do
-    a.pos = { x = C.hub.x, y = C.hub.y, z = C.hub.z }
+    a.pos = { x = HUB.x, y = HUB.y, z = HUB.z }
     step(100)
     server.on["races:host"]({ source = 1 }, t.id, 1)
     server.on["races:go"]({ source = 1 })
-    step(C.countdown + 100)
-    local n, where, warned = #t.line // 2, 1, nil
+    step(2500)
+    assert(apart(a.pos, t.grid[1]) < 0.1 and #t.states == 0 or next(a.map), t.id .. ": barriers")
+    for _, s in ipairs(t.states) do
+        assert((a.map[s[1] >= 0x80000000 and s[1] - 0x100000000 or s[1]] or 0) & 0xFFFFFFFF == s[2], t.id .. ": barriers")
+    end
+    step(C.countdown - 2400)
+    local n, where, warned = #t.line // 2, t.oneway and 1 or t.checkpoints[#t.checkpoints].at, nil   -- from the start line
+    local pace = 1 / (t.length / n)      -- points a metre
     a.drive = function(g)
-        where = where + 0.05   -- 50 m/s
+        where = where + pace             -- 50 m/s
+        if t.oneway then where = math.min(where, n - 0.001) end
         local i, f = (math.floor(where) - 1) % n + 1, where % 1
         local j = i % n + 1
         g.pos = { x = t.line[2 * i - 1] * (1 - f) + t.line[2 * j - 1] * f, y = t.line[2 * i] * (1 - f) + t.line[2 * j] * f, z = t.checkpoints[1].z }
-        local cps, best = t.checkpoints, nil
-        for _, cp in ipairs(cps) do if (g.pos.x - cp.x) ^ 2 + (g.pos.y - cp.y) ^ 2 < 3600 then g.pos.z = cp.z end end
+        local ahead = math.huge          -- as high as the gate it is at or coming to
+        for _, cp in ipairs(t.checkpoints) do
+            local d = (cp.at - where + 1) % n
+            if d < ahead then ahead, g.pos.z = d, cp.z end
+        end
         if g.sent.gate.warn then warned = warned or g.sent.gate.warn .. " at " .. where end
     end
     a.sent.over = nil
@@ -400,11 +464,18 @@ for _, t in ipairs(TRACKS) do
     a.drive = nil
     assert(not warned, t.id .. ": " .. tostring(warned))
     assert(a.sent.over and a.sent.over.results[1].finished, t.id .. ": not finished, " .. (a.sent.standings.rows[1].passed) .. " passed")
+    assert(next(a.map) == nil, t.id .. ": barriers left out")
     step(C.results + 100)
+    assert(apart(a.to, HUB) < 0.1, t.id .. ": not put back")
 end
 check(a.zones[#a.zones].zone == 4 and server.store.zones_c5r_id1[4], "zones on the longest track too")
-check(true, "all ten tracks can be driven to the end with no false warning")
-a.pos = { x = C.hub.x, y = C.hub.y, z = C.hub.z }
+do
+    server.on["races:host"]({ source = 1 }, "s1", 5)
+    check(server.env.RACES_TEST.lobby().laps == 1, "a race from A to B has no laps")
+    server.on["races:leave"]({ source = 1 })
+end
+check(true, "all forty tracks can be driven to the end with no false warning")
+a.pos = { x = HUB.x, y = HUB.y, z = HUB.z }
 step(300)
 
 -- Leaving --------------------------------------------------------------------------
@@ -422,14 +493,26 @@ clients[2] = nil
 step(300)
 check(labels(late) == "Race", "everyone gone: the hub is free")
 
--- The game's blips not found: every circuit from one spot, as before v0.5.0.
-PLACES[0xDA361677] = nil
+-- One of the game's blips not found: its tracks are raced from their own grids, the rest as ever.
+PLACES[0xDA361677], PLACES[0xF13DBBB8] = nil, nil
 do
     local g, n = client(4, true), 0
     g.env.Log.warn = function() n = n + 1 end
     g.env.RACES_TEST.look()
+    g.pos = at(PLACES[0xC36784C5])
     step(200)
     press(4)
-    check(n == 1 and #g.sent.menu.tracks == 10, "blips not found: said once, and all ten can still be raced")
+    check(n == 2 and #g.sent.menu.tracks == 3, "blips not found: said once each, the other starts still work")
+    g.on["ui:message"]({}, { type = "close" })
+    for _, id in ipairs { "c1r", "c4r", "c6", "m3", "m4", "m5", "m6", "m7", "m8" } do
+        g.pos = at(byId[id].grid[1])
+        step(200)
+        press(4)
+        local there
+        for _, t in ipairs(g.sent.menu.tracks) do there = there or t.id == id end
+        assert(there, id .. " isn't offered at its grid")
+        g.on["ui:message"]({}, { type = "close" })
+    end
+    check(true, "and each of its tracks can be raced from its grid")
 end
 print("all passed")

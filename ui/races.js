@@ -30,7 +30,10 @@ const far = metres => metric ? `${(metres / 1000).toFixed(1)} km` : `${(metres /
 const near = metres => metric ? `${metres} m` : `${Math.round(metres * 3.28084)} ft`
 const unit = () => metric ? "km/h" : "mph"
 const speed = ms => Math.round(ms * (metric ? 3.6 : 2.23694))      // from metres a second
-const what = (laps, metres) => plural(laps) + (metres ? `, ${far(metres * laps)}` : "")
+// The laps of a race on a track, or that it goes from A to B.
+const oneway = id => !!(MAPS[id] && MAPS[id].oneway)
+const course = (id, laps) => oneway(id) ? "One way" : plural(laps)
+const what = (id, laps, metres) => course(id, laps) + (metres ? `, ${far(metres * laps)}` : "")
 // Set only when it changes: some of these are asked for every frame.
 const put = (id, text) => { const e = $(id); if (e.textContent !== String(text)) e.textContent = text }
 
@@ -82,14 +85,14 @@ function drawable(id, w, h, pad) {
     if (!m) return null
     const at = placer(id, w, h, pad), n = m.line.length
     const points = m.line.map((_, i) => at(...m.line[(m.start + i) % n]))
-    const point = i => points[((i % n) + n) % n]
+    const point = i => points[m.oneway ? Math.min(n - 1, Math.max(0, i)) : ((i % n) + n) % n]
     const heading = i => {
         const a = point(i - 1), b = point(i + 1), d = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1
         return [(b[0] - a[0]) / d, (b[1] - a[1]) / d]
     }
     return {
         ...m, at, point, heading,
-        whole: path(points) + "Z",
+        whole: path(points) + (m.oneway ? "" : "Z"),
         zone: z => path(Array.from({ length: m.cuts[z + 1] - m.cuts[z] + 1 }, (_, i) => point(m.cuts[z] + i))),
         across: (i, size) => {
             const [x, y] = point(i), [u, v] = heading(i)
@@ -118,7 +121,8 @@ function drawMap() {
     if (!t) return
     svg.append(shape("path", { d: t.whole, stroke: "#ffffff", "stroke-width": 6 }))
     const ticks = t.cuts.slice(1, -1).map(c => t.across(c, 11)).join("")
-    for (const [d, stroke, width] of [[ticks, DARK, 8], [ticks, ACCENT, 3.5], [t.across(0, 15), DARK, 14], [t.across(0, 15), "#ffffff", 7]])
+    const ends = t.across(0, 15) + (t.oneway ? t.across(t.cuts[t.cuts.length - 1], 15) : "")
+    for (const [d, stroke, width] of [[ticks, DARK, 8], [ticks, ACCENT, 3.5], [ends, DARK, 14], [ends, "#ffffff", 7]])
         svg.append(shape("path", { d, stroke, "stroke-width": width }))
     t.names.forEach((_, z) => {
         const i = Math.floor(t.cuts[z] + (t.cuts[z + 1] - t.cuts[z]) * .79), [x, y] = t.point(i), [u, v] = t.heading(i)
@@ -151,8 +155,9 @@ function show() {
     $("forward").setAttribute("aria-pressed", !isBack())
     $("reverse").setAttribute("aria-pressed", isBack())
     $("direction").hidden = !other(false) || !other(true)
-    put("best-what", `${isBack() ? "Reverse" : "Forward"}, ${plural(laps)}`)
-    put("sum", `${picked.name}, ${what(laps, picked.length)}`)
+    $("lapping").hidden = oneway(picked.id)
+    put("best-what", `${isBack() ? "Reverse, " : other(true) ? "Forward, " : ""}${course(picked.id, laps)}`)
+    put("sum", `${picked.name}, ${what(picked.id, laps, picked.length).toLowerCase()}`)
     drawBest()
     ugc.send({ type: "best", track: picked.id, laps })
 }
@@ -160,7 +165,7 @@ function show() {
 function pick(t, n) {
     if (!t) return
     picked = t
-    laps = Math.min(maxLaps, Math.max(1, n))
+    laps = oneway(t.id) ? 1 : Math.min(maxLaps, Math.max(1, n))
     show()
 }
 
@@ -178,8 +183,8 @@ function menu(m) {
         b.onclick = () => pick(t, t.laps)
         return b
     }))
-    if (picked) pick(tracks.find(t => t.id === picked.id) || tracks[0], laps)
-    else pick(tracks[0], tracks[0].laps)
+    const same = picked && tracks.find(t => t.id === picked.id)
+    pick(same || tracks[0], same ? laps : tracks[0].laps)
 }
 
 $("forward").onclick = () => pick(other(false), laps)
@@ -204,8 +209,8 @@ function hub(m) {
     hubLine = !m.kind ? null : {
         text: m.kind === "free" ? "Free to race"
             : m.kind === "foot" ? "Bring a vehicle"
-            : m.kind === "on" ? `${m.track}, lap ${m.lap} of ${m.laps}`
-            : `${m.track}, ${plural(m.laps)}${m.full ? ", full" : m.away ? ", from the marked start" : ""}`,
+            : m.kind === "on" ? oneway(m.id) ? `${m.track}, a race is on` : `${m.track}, lap ${m.lap} of ${m.laps}`
+            : `${m.track}, ${course(m.id, m.laps).toLowerCase()}${m.full ? ", full" : m.away ? ", from the marked start" : ""}`,
         ends: m.kind === "open" ? now() + m.closesIn : null,
     }
 }
@@ -226,7 +231,7 @@ function lobby(m) {
         return
     }
     tower(m.track, left(lobbyEnds), "wide", m.racers.map((r, i) => row(i + 1, r.name, r.host ? "Host" : "", r.me ? "me" : "")))
-    put("about-what", what(m.laps, m.length))
+    put("about-what", what(m.id, m.laps, m.length))
     put("about-count", `${m.racers.length} of ${m.places} racers`)
     outline($("about-map"), m.id, 120, 84, 9, 4)
 }
@@ -262,7 +267,7 @@ function drawLive(id) {
         live.zones[z] = shape("path", { d: t.zone(z), "stroke-width": 4.5 })
         svg.append(live.zones[z])
     }
-    const ticks = t.cuts.slice(0, -1).map(c => t.across(c, 6)).join("")
+    const ticks = (t.oneway ? t.cuts : t.cuts.slice(0, -1)).map(c => t.across(c, 6)).join("")
     svg.append(shape("path", { d: ticks, stroke: DARK, "stroke-width": 5 }), shape("path", { d: ticks, stroke: "#ffffff", "stroke-width": 2 }))
 }
 
@@ -300,12 +305,12 @@ function drawZones() {
 function begin(m) {
     results({ open: false })
     lobbyEnds = null
-    race = { ...m, per: m.total / m.laps, times: [], best: null, finished: false, cells: [], zone: 0, zoneFrom: 0, metres: 0, lap: 1, seen: null }
+    race = { ...m, per: m.total / m.laps, times: [], best: null, finished: false, cells: [], zone: 0, zoneFrom: 0, metres: 0, lap: 1, passed: 0, seen: null }
     start = now() + m.startIn
     endsAt = null
     notices.length = 0
     $("done").hidden = true
-    tower(m.track, plural(m.laps), "", list(around(m.racers.length, m.slot - 1), i => row(i + 1, m.racers[i], "", i === m.slot - 1 ? "me" : "")))
+    tower(m.track, course(m.id, m.laps), "", list(around(m.racers.length, m.slot - 1), i => row(i + 1, m.racers[i], "", i === m.slot - 1 ? "me" : "")))
     $("cells").replaceChildren(...m.zones.map((_, z) => cell(z)))
     drawLive(m.id)
     drawZones()
@@ -334,6 +339,7 @@ function checkpoint(m) {
         race.metres = 0
     }
     race.lap = m.lap
+    race.passed = m.passed
     if (k === per) {
         const n = m.passed / per, t = m.at - (times[m.passed - per] || 0), d = race.best && t - race.best
         if (!done) {
@@ -397,12 +403,12 @@ function finished(f) {
     notices.length = 0
     race.finished = f.ms
     drawZones()
-    put("done-what", `${race.track}, ${plural(race.laps)}`)
+    put("done-what", `${race.track}, ${course(race.id, race.laps)}`)
     put("done-place", f.place)
     put("done-th", ending(f.place))
     put("done-time", fmt(f.ms))
     put("done-behind", f.behind ? `${gap(f.behind.ms, 3)} behind ${f.behind.name}` : "Winner")
-    put("done-lap", f.best ? `Best lap ${fmt(f.best)}` : "")
+    put("done-lap", f.best && !oneway(race.id) ? `Best lap ${fmt(f.best)}` : "")
     put("done-how", f.how === "record" ? "New track record" : f.how === "best" ? "Your best time yet" : "")
     $("done-cells").replaceChildren(...f.zones.map((c, z) => {
         const e = cell(z)
@@ -504,7 +510,7 @@ function results(m) {
     $("results").hidden = !m.open
     resultsEnd = m.open ? now() + m.closesIn : null
     if (!m.open) return
-    put("results-what", `${m.track}, ${plural(m.laps)}`)
+    put("results-what", `${m.track}, ${course(m.id, m.laps)}`)
     $("results").classList.toggle("many", m.results.length > SHOWN)
     // The fastest are marked, when there was anyone to be faster than.
     const least = of => m.results.length > 1 ? Math.min(...m.results.map(r => of(r) || Infinity)) : null
@@ -563,7 +569,7 @@ function frame() {
         $("corner").hidden = false
         $("speed").hidden = $("cells").hidden = !going || race.finished !== false
         if (going) {
-            put("tower-left", `Lap ${race.lap}/${race.laps}`)
+            put("tower-left", oneway(race.id) ? `Gate ${Math.min(race.passed + 1, race.total)}/${race.total}` : `Lap ${race.lap}/${race.laps}`)
             put("tower-right", fmt(race.finished === false ? ms : race.finished))
             if (race.finished === false) {
                 const e = $("cells").children[race.zone], took = ms - race.zoneFrom

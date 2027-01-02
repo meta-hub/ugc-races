@@ -4,7 +4,6 @@
 -- wrong way, and what the page shows. The server times the zones.
 
 local C = CONFIG
-local HUB = C.hub
 local DRIVER = -1
 
 local byId = {}
@@ -103,45 +102,41 @@ end
 
 -- The track's barriers ---------------------------------------------------------
 
--- The game keeps a set of barriers for each circuit and swaps them with map
+-- The game keeps a set of barriers for many tracks and swaps them with map
 -- states, as its own race script does. Everyone swaps, racing or not: a car
 -- would otherwise be seen driving through a barrier. Ids are signed here.
 local function signed(n) return n >= 0x80000000 and n - 0x100000000 or n end
 local ME = signed(Hash.joaat("ugc_races"))
 local PRIORITY = 3000                  -- what the game's races ask with
-local KEYS = { 0x9F4E7E44, 0x70EE08F6, 0xEEB4FF18 }
-local COMMON = 0x639C4FFC              -- the second key's value, the same on every circuit
 local SETTLE, GIVE_UP = 500, 7000      -- ms
 
 local dressed                          -- the id of the track whose barriers are out
 local dressing                         -- { at, failed }: until the game has swapped them
 
-local function layout(track, i) return i == 2 and COMMON or track.layout end
-
-local function active()
-    local out = {}
-    for i, key in ipairs(KEYS) do
-        out[i] = ("%08X"):format((_UNNAMED.GetActiveMapState(signed(key)) or 0) & 0xFFFFFFFF)
+-- What the map states a track asks for are now, and what it wants them to be.
+local function states(track)
+    local is, want = {}, {}
+    for i, s in ipairs(track.states) do
+        is[i] = ("%08X"):format((_UNNAMED.GetActiveMapState(signed(s[1])) or 0) & 0xFFFFFFFF)
+        want[i] = ("%08X"):format(s[2])
     end
-    return table.concat(out, " ")
+    return table.concat(is, " "), table.concat(want, " ")
 end
 
 local function dress(id)
-    local track = byId[id]
+    local track, was = byId[id], byId[dressed]
     id = track and id
     if id == dressed then return end
     dressed, dressing = id, nil
     local ok, err = pcall(function()
-        if track then
-            Log.info(("races: barriers for %s, from %s"):format(track.name, active()))
-            for i, key in ipairs(KEYS) do
-                _UNNAMED.AddMapStateRequest(ME, signed(key), signed(layout(track, i)), PRIORITY, true, false, 0.0, 0)
-            end
-            dressing = { at = Timer.now() }
-        else
-            -- Not forced: the game puts its own back when it suits.
-            for _, key in ipairs(KEYS) do _UNNAMED.RemoveMapStateRequest(ME, signed(key), true) end
+        -- Not forced: the game puts its own back when it suits.
+        for _, s in ipairs(was and was.states or {}) do _UNNAMED.RemoveMapStateRequest(ME, signed(s[1]), true) end
+        if not track or #track.states == 0 then return end
+        Log.info(("races: barriers for %s, from %s"):format(track.name, (states(track))))
+        for _, s in ipairs(track.states) do
+            _UNNAMED.AddMapStateRequest(ME, signed(s[1]), signed(s[2]), PRIORITY, true, false, 0.0, 0)
         end
+        dressing = { at = Timer.now() }
     end)
     if not ok then Log.warn("races: couldn't change the barriers: " .. tostring(err)) end
 end
@@ -153,15 +148,12 @@ local function dressTick(t)
     _UNNAMED.N_0xB3F14DF572966FCA()        -- _FORCE_MAP_STATE_CHANGES_THIS_FRAME
     if t - d.at < SETTLE then return end   -- the requests are queued first
     local waiting = false
-    for _, key in ipairs(KEYS) do          -- _HAS_MAP_STATE_PENDING_CHANGE
-        waiting = _UNNAMED.N_0x6D433D5A67282592(key, true) == true or waiting
+    for _, s in ipairs(byId[dressed].states) do    -- _HAS_MAP_STATE_PENDING_CHANGE
+        waiting = _UNNAMED.N_0x6D433D5A67282592(s[1], true) == true or waiting
     end
     if waiting and t - d.at < GIVE_UP then return end
     dressing = nil
-    local track, want = byId[dressed], {}
-    for i in ipairs(KEYS) do want[i] = ("%08X"):format(layout(track, i)) end
-    want = table.concat(want, " ")
-    local is = active()
+    local is, want = states(byId[dressed])
     if waiting or is ~= want then
         Log.warn(("races: barriers are %s, not %s, after %d ms%s"):format(is, want, t - d.at, waiting and ", still changing" or ""))
     else
@@ -260,7 +252,7 @@ local function openMenu(venue)
     menu = true
     local list = {}
     for _, t in ipairs(TRACKS) do
-        if venue.tracks[t.id] then list[#list + 1] = { id = t.id, name = t.name, length = t.length, laps = t.laps, checkpoints = #t.checkpoints } end
+        if venue.tracks[t.id] then list[#list + 1] = { id = t.id, name = t.name, length = t.length, laps = t.laps, oneway = t.oneway, checkpoints = #t.checkpoints } end
     end
     send("menu", { open = true, tracks = list, maxLaps = C.maxLaps, metric = metric() })
     UI.focus(true)
@@ -286,20 +278,20 @@ Events.on("races:best", function(_, b) send("best", b) end)
 -- one is can't be used from a mod (its answer is typed as an entity), but the
 -- one that names the closest place of a kind within a radius can: asked with
 -- different radii from three points, it gives the spot.
-local STEP, REACH = 40, 480        -- metres
+local FAR = 6000                   -- metres: further than any of them is from where we ask
 local asked = 0
-local function closest(x, y, r, kind)
+local function closest(x, y, z, r, kind)
     asked = asked + 1
     if asked % 40 == 0 then Thread.sleep(0) end
-    return _UNNAMED.N_0x19AE747E17A5C889({ x = x, y = y, z = HUB.z }, r + 0.0, signed(kind)) & 0xFFFFFFFF
+    return _UNNAMED.N_0x19AE747E17A5C889({ x = x, y = y, z = z }, r + 0.0, signed(kind)) & 0xFFFFFFFF
 end
 
--- The middle of the part of the site each place is the closest to.
-local function scan(kind)
+-- The middle of the part of a square each place is the closest to.
+local function scan(kind, cx, cy, z, reach, step)
     local seen = {}
-    for x = HUB.x - REACH, HUB.x + REACH, STEP do
-        for y = HUB.y - REACH, HUB.y + REACH, STEP do
-            local id = closest(x, y, 2000, kind)
+    for x = cx - reach, cx + reach, step do
+        for y = cy - reach, cy + reach, step do
+            local id = closest(x, y, z, FAR, kind)
             local s = seen[id] or { x = 0, y = 0, n = 0 }
             s.x, s.y, s.n = s.x + x, s.y + y, s.n + 1
             seen[id] = s
@@ -308,80 +300,104 @@ local function scan(kind)
     return seen
 end
 
-local function range(x, y, kind, place)
-    if closest(x, y, 2000, kind) ~= place then return end
-    local lo, hi = 0, 2000
+local function range(x, y, z, kind, place)
+    if closest(x, y, z, FAR, kind) ~= place then return end
+    local lo, hi = 0, FAR
     for _ = 1, 32 do
         local r = (lo + hi) / 2
-        if closest(x, y, r, kind) == place then hi = r else lo = r end
+        if closest(x, y, z, r, kind) == place then hi = r else lo = r end
     end
     return hi
 end
 
-local function pinpoint(kind, place, x, y)
-    for _ = 1, 3 do                -- closer in, the answer is finer
-        local d = range(x, y, kind, place)
+local function pinpoint(kind, place, x, y, z)
+    for _ = 1, 4 do                -- closer in, the answer is finer
+        local d = range(x, y, z, kind, place)
         if not d then return end
         local to = {}
         for i, way in ipairs { { 1, 0 }, { 0, 1 } } do
             for _, s in ipairs { 5, -5 } do
-                local e = not to[i] and range(x + way[1] * s, y + way[2] * s, kind, place)
+                local e = not to[i] and range(x + way[1] * s, y + way[2] * s, z, kind, place)
                 if e then to[i] = (d * d - e * e + s * s) / (2 * s) end
             end
         end
         if not to[1] or not to[2] then return end
         x, y = x + to[1], y + to[2]
     end
-    local d = range(x, y, kind, place)
-    return d and d < 60 and { x = x, y = y, z = HUB.z } or nil    -- what is left is height
+    local d = range(x, y, z, kind, place)
+    return d and d < 100 and { x = x, y = y, z = z } or nil    -- what is left is height
 end
 
--- All of them, or nil and why not.
-local function findVenues()
-    local kinds, scans, out = {}, {}, {}
-    for _, p in ipairs(Progress.places()) do kinds[p.hash] = { p.category, p.parent, p.grandparent, p.hash } end
-    for i, v in ipairs(C.venues) do
-        for _, kind in ipairs(kinds[v.place] or { v.place }) do
-            if kind ~= 0 and not out[i] then
-                scans[kind] = scans[kind] or scan(kind)
-                local s = scans[kind][v.place]
-                out[i] = s and pinpoint(kind, v.place, s.x / s.n, s.y / s.n)
+-- Looks for one start: near the grids of its tracks, then further out.
+local function find(v, kinds)
+    for _, area in ipairs { { 480, 80 }, { 3000, 300 } } do
+        for _, id in ipairs(v.tracks) do
+            local g = byId[id].grid[1]
+            for _, kind in ipairs(kinds) do
+                if kind ~= 0 then
+                    local s = scan(kind, g.x, g.y, g.z, area[1], area[2])[v.place]
+                    local at = s and pinpoint(kind, v.place, s.x / s.n, s.y / s.n, g.z)
+                    if at then return at end
+                end
             end
         end
-        if not out[i] then
-            return nil, ("%08X %s"):format(v.place, kinds[v.place] and "wasn't found" or "isn't one of the map's places")
-        end
-        out[i].tracks = {}
-        for _, id in ipairs(v.tracks) do out[i].tracks[id] = true end
     end
-    return out
 end
 
-local function setVenues(found)
-    venues = found
-    if not venues then             -- as before: every circuit from the middle of the site
-        venues = { { x = HUB.x, y = HUB.y, z = HUB.z, tracks = {} } }
-        for id in pairs(byId) do venues[1].tracks[id] = true end
-    end
-    for _, v in ipairs(venues) do
-        local ids = {}
-        for id in pairs(v.tracks) do ids[#ids + 1] = id end
-        table.sort(ids)
-        Log.info(("races: a start at %.1f, %.1f for %s"):format(v.x, v.y, table.concat(ids, ", ")))
-    end
+local function addVenue(at, ids)
+    local v = { x = at.x, y = at.y, z = at.z, tracks = {} }
+    for _, id in ipairs(ids) do v.tracks[id] = true end
+    venues[#venues + 1] = v
+    Log.info(("races: a start at %.1f, %.1f for %s"):format(v.x, v.y, table.concat(ids, ", ")))
     markMap()
 end
 
+local function placeKinds()
+    local kinds = {}
+    for _, p in ipairs(Progress.places()) do kinds[p.hash] = { p.category, p.parent, p.grandparent, p.hash } end
+    return kinds
+end
+
+-- Each can be used as soon as it is found. One that isn't has its tracks
+-- raced from their own grids instead.
 local function lookForVenues()
-    local why
-    for _ = 1, 10 do               -- the places may not be loaded yet
-        local ok, found, no = pcall(findVenues)
-        if ok and found then return setVenues(found) end
-        why = ok and no or found
+    venues = {}
+    local left, why = {}, nil
+    for i, v in ipairs(C.venues) do left[i] = v end
+    for try = 1, 10 do             -- the places may not be loaded yet
+        local ok, kinds = pcall(placeKinds)
+        why = ok and "not found" or tostring(kinds)
+        for i = #left, 1, -1 do
+            local v = left[i]
+            if ok and kinds[v.place] then
+                local fine, at = pcall(find, v, kinds[v.place])
+                if fine and at then
+                    addVenue(at, v.tracks)
+                    table.remove(left, i)
+                elseif not fine then
+                    why = tostring(at)
+                elseif try > 1 then     -- it is loaded, and isn't where we look
+                    left[i].gone = true
+                end
+            end
+        end
+        local more = false
+        for _, v in ipairs(left) do more = more or not v.gone end
+        if not more then break end
         Thread.sleep(3000)
     end
-    Log.warn("races: the game's race blips weren't found, so races start at one spot: " .. tostring(why))
-    setVenues(nil)
+    for _, v in ipairs(left) do
+        Log.warn(("races: the game's race blip %08X: %s, so its races start at their grids"):format(v.place, why))
+        local groups = {}          -- grids close together are one start
+        for _, id in ipairs(v.tracks) do
+            local g, into = byId[id].grid[1], nil
+            for _, o in ipairs(groups) do
+                if dist(o.at, g) <= C.radius then into = into or o end
+            end
+            if into then into.ids[#into.ids + 1] = id else groups[#groups + 1] = { at = g, ids = { id } } end
+        end
+        for _, g in ipairs(groups) do addVenue(g.at, g.ids) end
+    end
 end
 
 -- At a race start ----------------------------------------------------------------
@@ -424,7 +440,7 @@ local function atHub(ped, car)
         return {}
     end
     if state.racing then
-        hint("on", { track = state.racing, laps = state.laps, lap = state.lap })
+        hint("on", { track = state.racing, id = state.on, laps = state.laps, lap = state.lap })
         return {}
     elseif state.track then
         if ours() then
@@ -435,7 +451,7 @@ local function atHub(ped, car)
             end
             return { hold = leave }
         end
-        hint("open", { track = state.track, laps = state.laps, closes = stateAt + state.closesIn, full = state.full or false, away = not venue.tracks[state.id] })
+        hint("open", { track = state.track, id = state.id, laps = state.laps, closes = stateAt + state.closesIn, full = state.full or false, away = not venue.tracks[state.id] })
         if car and not state.full and venue.tracks[state.id] then
             return { tap = { text = "Join", use = function() Net.toServer("races:join") end } }
         end
@@ -519,9 +535,11 @@ end
 local function posts(cp) return { a = post(cp.a), b = post(cp.b) } end
 
 -- The way the track runs at a point of its line, one long.
-local function along(line, i)
+local function along(track, i)
+    local line = track.line
     local n = #line // 2
     local a, b = (i - 2) % n, i % n
+    if track.oneway then a, b = math.max(i - 2, 0), math.min(i, n - 1) end
     local x, y = line[2 * b + 1] - line[2 * a + 1], line[2 * b + 2] - line[2 * a + 2]
     local d = math.max(0.01, math.sqrt(x * x + y * y))
     return x / d, y / d
@@ -530,12 +548,33 @@ end
 local NEAR = 60            -- metres: driving past a gate this close misses it
 local WRONG_AFTER = 1500   -- ms
 
+-- A twisty track can run past its next gate, or the one after, on the way to
+-- it: how close to this one still counts as missing it, and whether being at
+-- the one after does.
+local function around(r, cp)
+    local track, after = r.track, checkpoint(r.next + 1)
+    local line, cps = track.line, track.checkpoints
+    local n = #line // 2
+    local i = r.next == 1 and track.oneway and 1 or cps[(r.next - 2) % #cps + 1].at
+    local ux, uy = along(track, cp.at)
+    r.near, r.skip = NEAR, after ~= nil
+    while i ~= cp.at do
+        local x, y = line[2 * i - 1], line[2 * i]
+        local d = math.sqrt((x - cp.x) ^ 2 + (y - cp.y) ^ 2)
+        if (x - cp.x) * ux + (y - cp.y) * uy > 0 then r.near = math.min(r.near, math.max(cp.r + 3, d - 12)) end
+        if after and (x - after.x) ^ 2 + (y - after.y) ^ 2 < (after.r + 12) ^ 2 then r.skip = false end
+        i = i % n + 1
+    end
+    r.around = r.next
+end
+
 -- Past the gate without going through it. Going back behind it ends that.
 local function missedIt(r, cp, pos, d)
-    if d > NEAR then
+    if r.around ~= r.next then around(r, cp) end
+    if d > r.near then
         r.side = nil
     else
-        local x, y = along(r.track.line, cp.at)
+        local x, y = along(r.track, cp.at)
         local side = (pos.x - cp.x) * x + (pos.y - cp.y) * y
         if side < 0 then
             r.missed = false
@@ -545,7 +584,7 @@ local function missedIt(r, cp, pos, d)
         r.side = side
     end
     local after = checkpoint(r.next + 1)
-    if after and dist(pos, after) <= after.r then r.missed = true end
+    if r.skip and after and dist(pos, after) <= after.r then r.missed = true end
     return r.missed
 end
 
@@ -558,6 +597,7 @@ local function wrongWay(r, cp, pos, t)
         local line, cps = r.track.line, r.track.checkpoints
         local n = #line // 2
         local i, best, where = cps[(r.next - 2) % #cps + 1].at, math.huge, nil
+        if r.next == 1 and r.track.oneway then i = 1 end
         for _ = 1, n do
             local d = (line[2 * i - 1] - pos.x) ^ 2 + (line[2 * i] - pos.y) ^ 2
             if d < best then best, where = d, i end
@@ -567,7 +607,7 @@ local function wrongWay(r, cp, pos, t)
         local s = (t - from.t) / 1000
         local vx, vy = (pos.x - from.x) / s, (pos.y - from.y) / s
         local speed = math.sqrt(vx * vx + vy * vy)
-        local x, y = along(line, where)
+        local x, y = along(r.track, where)
         local with = speed > 0 and (vx * x + vy * y) / speed or 0
         if best > NEAR ^ 2 or with > 0 and speed > 2 then
             r.wrongAt = nil
@@ -651,6 +691,9 @@ Events.on("races:start", function(_, s)
         id = s.race, track = track, laps = s.laps, total = s.laps * #track.checkpoints, slot = s.slot,
         startAt = s.startAt, next = 1, me = s.you, offset = s.startAt - s.startIn - Timer.now(),
     }
+    -- Which way we face, for when the server puts us back here.
+    local ped, car = me()
+    if ped ~= 0 then Net.toServer("races:facing", s.race, ENTITY.GetEntityHeading(car or ped)) end
     markMap()
     send("start", {
         track = track.name, id = track.id, length = track.length, laps = s.laps, racers = s.racers, slot = s.slot,
@@ -734,9 +777,9 @@ Thread.spawn(function()
     local last
     while true do
         local ok, err = pcall(tick, Timer.now())
-        if not ok and err ~= last then
-            last = err
-            Log.warn("races: " .. tostring(err))
+        if not ok and tostring(err) ~= last then
+            last = tostring(err)
+            Log.warn("races: " .. last)
         end
         Thread.sleep(0)
     end
